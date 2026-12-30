@@ -333,14 +333,20 @@ in `code`. Those of `context` are printed when it is elaborated, with
 @[export lean_wasm_compile_with_context]
 def wasmCompileWithContext (context code : String) (fileName : String := "<input>") :
     IO UInt32 := do
+  IO.eprintln s!"[WASM DEBUG] wasmCompileWithContext called, context cached={(← wasmContextCache.get).any (·.1 == context)}"
   let ctxState ← match (← wasmContextCache.get).find? (·.1 == context) with
     | some (_, s) => pure s
     | none =>
+      IO.eprintln "[WASM DEBUG] wasmCompileWithContext: parsing context header..."
       let inputCtx := Parser.mkInputContext context fileName
       let (header, parserState, headerMessages) ← Parser.parseHeader inputCtx
+      IO.eprintln "[WASM DEBUG] wasmCompileWithContext: getting env..."
       let env ← getOrCreateWasmEnvFor (Elab.headerToImports header)
+      IO.eprintln "[WASM DEBUG] wasmCompileWithContext: building command state (preamble)..."
       let cmdState ← mkWasmCommandState env
+      IO.eprintln "[WASM DEBUG] wasmCompileWithContext: elaborating context..."
       let (msgs, s) ← wasmElabCommands inputCtx cmdState parserState headerMessages
+      IO.eprintln "[WASM DEBUG] wasmCompileWithContext: context elaborated, printing messages..."
       wasmPrintMessages inputCtx.fileMap msgs (fromContext := true)
       -- Keep only what `code` builds on; messages, info trees and pending
       -- tasks belong to the context's own run.
@@ -350,10 +356,14 @@ def wasmCompileWithContext (context code : String) (fileName : String := "<input
       wasmContextCache.modify fun cache =>
         let cache := cache.push (context, s)
         cache.extract (cache.size - min cache.size wasmContextCacheSize) cache.size
+      IO.eprintln "[WASM DEBUG] wasmCompileWithContext: context cached."
       pure s
+  IO.eprintln "[WASM DEBUG] wasmCompileWithContext: elaborating code against context state..."
   let inputCtx := Parser.mkInputContext code fileName
   let (msgs, _) ← wasmElabCommands inputCtx ctxState {}
+  IO.eprintln "[WASM DEBUG] wasmCompileWithContext: code elaborated, printing messages..."
   wasmPrintMessages inputCtx.fileMap msgs (fromContext := false)
+  IO.eprintln "[WASM DEBUG] wasmCompileWithContext: done."
   return if msgs.toList.any (·.severity == .error) then 1 else 0
 
 /-- Whether Lean was built with an address sanitizer enabled. -/
