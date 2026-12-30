@@ -980,25 +980,21 @@ if(CMAKE_SYSTEM_NAME MATCHES "Emscripten")
   # glue JS and blocked all DCE (WebKit on iPhone dies compiling the result).
   # PTHREAD_POOL_SIZE pre-spawns worker threads so Lean can create threads without
   # the main thread blocking (Emscripten can't spawn a worker synchronously); 4
-  # matched the working 4.28 build. Raised to 16 (diagnostic, see
-  # https://github.com/cauli/lean4/pull/7): repeated `wasmCompileWithContext`
-  # calls hang after the pool's threads are exhausted by async kernel-check
-  # tasks (module-system `theorem`s realize their proof check as a background
-  # `Task` via `addConstAsync`) that this single-threaded worker never drains;
-  # a bigger pool buys more calls before exhaustion while the actual leak is
-  # tracked down. STACK_SIZE=16MB covers whatever import work
+  # matched the working 4.28 build. (Temporarily raised to 16 to check whether
+  # a `wasmCompileWithContext` hang was thread-pool exhaustion; it hung at the
+  # exact same point regardless, ruling that out — see
+  # https://github.com/cauli/lean4/pull/7 — so this is back to the original,
+  # known-good 4.) STACK_SIZE=16MB covers whatever import work
   # still runs on the main wasm stack (Emscripten's 64KB default overflows it).
   # INITIAL_MEMORY must exceed static data + the 16MB stack + per-thread TLS; the
-  # pthread layout needed ~22MB up front at PTHREAD_POOL_SIZE=4 (the default
-  # 16MB fails to link); bumped to 128MB for the extra threads' TLS at 16.
-  # Shared memory does NOT grow here (the browser's SharedArrayBuffer isn't
-  # resizable in this config), so the worker reserves the real size up front;
-  # MAXIMUM_MEMORY=4GB raises the wasm32 ceiling from 2GB so we can test
-  # whether the import fits.
+  # pthread layout needs ~22MB up front (the default 16MB fails to link). Shared
+  # memory does NOT grow here (the browser's SharedArrayBuffer isn't resizable in
+  # this config), so the worker reserves the real size up front; MAXIMUM_MEMORY=4GB
+  # raises the wasm32 ceiling from 2GB so we can test whether the import fits.
   set(LEAN_EXE_PRELINK "python3 ${LEAN_SOURCE_DIR}/../script/gen-emscripten-exports.py --nm ${CMAKE_NM} --full ${CMAKE_BINARY_DIR}/emscripten-exports.txt --slim ${CMAKE_BINARY_DIR}/emscripten-exports-slim.txt ${LIB}/temp/libleanmain.a ${LIB}/temp/libleanshell.a ${LIB}/lean/libleancpp.a ${LIB}/lean/libInit.a ${LIB}/lean/libStd.a ${LIB}/lean/libLean.a ${LIB}/lean/libleanrt.a")
   string(
     APPEND LEAN_EXE_LINKER_FLAGS
-    " ${LIB}/temp/libleanshell.a ${TOOLCHAIN_STATIC_LINKER_FLAGS} ${EMSCRIPTEN_SETTINGS} ${EMSCRIPTEN_LINK_SETTINGS} -lnodefs.js -s EXIT_RUNTIME=1 -s MAIN_MODULE=2 -s ERROR_ON_UNDEFINED_SYMBOLS=0 -sEXPORTED_FUNCTIONS=@${CMAKE_BINARY_DIR}/emscripten-exports.txt -sEXPORTED_RUNTIME_METHODS=ccall,callMain,FS,ENV,getValue,setValue,stringToNewUTF8,UTF8ToString -s STACK_SIZE=16777216 -sINITIAL_MEMORY=134217728 -sMAXIMUM_MEMORY=4294967296 -sPTHREAD_POOL_SIZE=16"
+    " ${LIB}/temp/libleanshell.a ${TOOLCHAIN_STATIC_LINKER_FLAGS} ${EMSCRIPTEN_SETTINGS} ${EMSCRIPTEN_LINK_SETTINGS} -lnodefs.js -s EXIT_RUNTIME=1 -s MAIN_MODULE=2 -s ERROR_ON_UNDEFINED_SYMBOLS=0 -sEXPORTED_FUNCTIONS=@${CMAKE_BINARY_DIR}/emscripten-exports.txt -sEXPORTED_RUNTIME_METHODS=ccall,callMain,FS,ENV,getValue,setValue,stringToNewUTF8,UTF8ToString -s STACK_SIZE=16777216 -sINITIAL_MEMORY=67108864 -sMAXIMUM_MEMORY=4294967296 -sPTHREAD_POOL_SIZE=4"
   )
 endif()
 

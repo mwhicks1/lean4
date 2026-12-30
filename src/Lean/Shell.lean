@@ -113,31 +113,10 @@ private def wasmElabCommands (inputCtx : Parser.InputContext) (cmdState : Elab.C
     { commandState := cmdState, parserState, cmdPos := parserState.pos }
   return (msgs, s.commandState)
 
-/-- Elaborates `preamble` (a command, or several) against `cmdState`, folding
-the result into the returned state. `preamble` is parsed from its own input
-context, so it has no effect on the positions Lean reports for anything
-elaborated afterward from a different input context (the real `code`).
-
-Clears `snapshotTasks`/`prevLinterStates`/`codeQualityEntryTasks` from the
-returned state, the same as `wasmCompileWithContext` already does before
-caching a context's state: these hold `Task`s spawned while elaborating
-`preamble`, meant to be driven to completion by a scheduler. Nothing ever
-polls them in this single-threaded worker (that's why `wasmCompile` uses its
-own synchronous command loop instead of `Elab.IO.processCommands` to begin
-with), and leaving them in the state handed to a *separate* later
-`StateRefT'.run` call — rather than the run that created them — starves the
-WASM build's small fixed thread pool after only a few calls, hanging every
-later compile. -/
-private def wasmInjectPreamble (cmdState : Elab.Command.State) (preamble : String) :
-    IO Elab.Command.State := do
-  let inputCtx := Parser.mkInputContext preamble "<preamble>"
-  let (_, parserState, _) ← Parser.parseHeader inputCtx
-  let (_, s) ← wasmElabCommands inputCtx cmdState parserState
-  return { s with snapshotTasks := #[], prevLinterStates := none, codeQualityEntryTasks := #[] }
-
-/-- Builds the command state `wasmCompile`/`wasmCompileWithContext` start
-elaborating user code from, given `env` (as `getOrCreateWasmEnvFor` returns
-it).
+/-- Elaborates `text`'s own commands — from `parserState` on, i.e. everything
+after its header — against `cmdState`, with a `public section` inserted right
+after the header and elaborated *in the same command loop* as `text`'s own
+commands, rather than as a separate, disjoint pass run first.
 
 `getOrCreateWasmEnvFor` imports at `.exported` level, since that is the only
 data the WASM build ships. But that also sets `env.isExporting`, and with
@@ -149,17 +128,51 @@ fallback), but a `notation`/`infixl`/`prefix`/`scoped` command naming it does
 not go through that fallback when generating its pretty-printer unexpander, so
 it fails outright with "Unknown constant `_private.0...`" — for code that
 never asked to opt into the module system and never used `private` at all.
-
-Elaborating a `public section` first, via the normal command elaborator (not
-by prepending it to the user's own text, which would shift every reported
-line by one), restores classical default visibility for everything compiled
-afterward in this session, with no effect on position reporting. See
+Elaborating a `public section` first restores classical default visibility
+for everything compiled afterward in this session. See
 https://github.com/cauli/lean4/pull/7#issuecomment-8201883603 for the full
-writeup and a minimal, WASM-free reproduction. -/
-private def mkWasmCommandState (env : Environment) (messages : MessageLog := {})
-    (opts : Options := {}) : IO Elab.Command.State := do
-  let cmdState := Elab.Command.mkState env messages opts
-  wasmInjectPreamble cmdState "public section"
+writeup and a minimal, WASM-free reproduction.
+
+An earlier version elaborated `public section` via its own prior, disjoint
+`wasmElabCommands` call (parsed from its own input context, so as not to
+shift the position of anything parsed afterward) and folded the resulting
+state into the one passed to a *later*, separate call elaborating the real
+content. That is semantically equivalent to this (confirmed by a native,
+non-WASM repro: both give every later `theorem`/`notation`/etc. the same
+`public`-by-default visibility), but it hangs this single-threaded worker
+forever, the first time anything elaborated in the later call actually
+touches the environment (even a trivial `def`) — not from thread-pool
+exhaustion (confirmed by raising the WASM build's pthread pool 4→16 with no
+change in when it hung), but from something about running two *separate*
+`StateRefT'.run` passes against the same environment within one call that
+leaves some task this runtime depends on (most likely the kernel-check
+`Task` a `theorem`'s async proof-checking attaches to `Environment.checked`,
+per `Environment.addConstAsync`) unable to ever resolve, so that forcing it
+later (`Environment.toKernelEnv`'s `env.checked.get`, which any further
+`addDecl` needs) blocks forever.
+
+Folding the insertion into the *same* pass as `text`'s own commands avoids
+this: textually, `public section` is spliced in right after the header, and
+`parserState` is left pointing at exactly that splice point, so the command
+loop parses and elaborates it as a real first command — not skipped over as
+inert prefix text (an earlier mistake here: advancing the parser *past* the
+inserted text only shifts position bookkeeping, it never actually elaborates
+anything the parser doesn't see). Every message from `text`'s own commands
+is therefore reported one line later than in `text` itself — exactly the one
+line `public section\n` added before all of them — so every one of them has
+its line shifted back by 1 before being returned. -/
+private def wasmElabCommandsPublic (cmdState : Elab.Command.State) (text : String)
+    (fileName : String) (parserState : Parser.ModuleParserState) :
+    IO (MessageLog × Elab.Command.State) := do
+  let preamble := "public section\n"
+  let headerText := String.Pos.Raw.extract text 0 parserState.pos
+  let bodyText := String.Pos.Raw.extract text parserState.pos text.rawEndPos
+  let combinedInputCtx := Parser.mkInputContext (headerText ++ preamble ++ bodyText) fileName
+  let (bodyMsgs, s) ← wasmElabCommands combinedInputCtx cmdState parserState
+  let remap (m : Message) : Message := { m with
+    pos := { m.pos with line := m.pos.line - 1 }
+    endPos := m.endPos.map fun p => { p with line := p.line - 1 } }
+  return ({ bodyMsgs with unreported := bodyMsgs.unreported.map remap }, s)
 
 /--
 Compile Lean code using a cached environment.
@@ -187,33 +200,18 @@ def wasmCompile (code : String) (fileName : String := "<input>") : IO UInt32 := 
   let env ← getOrCreateWasmEnvFor (Elab.headerToImports header)
   IO.eprintln "[WASM DEBUG] Environment ready"
 
-  let opts : Options := {}
-  let cmdState ← mkWasmCommandState env headerMessages opts
-
-  -- Elaborate synchronously with `Frontend.processCommands` — a plain loop over
-  -- `Command.elabCommandTopLevel` — rather than `Elab.IO.processCommands`. The
-  -- latter drives elaboration through the language-server snapshot/task
-  -- infrastructure, which spawns elaboration tasks. In the single-threaded WASM
-  -- worker those tasks are never drained, leaving the runtime in a state where
-  -- the *next* `lean_wasm_compile` call fails immediately. The synchronous loop
-  -- creates no tasks, so the cached environment stays reusable across compiles.
-  let frontendCtx : Elab.Frontend.Context := { inputCtx }
-  -- Start parsing commands right after the header, so the header's `import` lines
-  -- are not re-parsed as commands (they aren't commands and would error).
-  let frontendState : Elab.Frontend.State :=
-    { commandState := cmdState, parserState := parserState, cmdPos := parserState.pos }
-  -- `Command.elabCommandTopLevel` resets `commandState.messages` at the start of
-  -- every command, so the final state holds only the last command's messages.
-  -- Collect the log after each command instead of reading the end state; seed it
-  -- with any header (import) parse errors.
-  let collect : Elab.Frontend.FrontendM MessageLog := do
-    let mut acc : MessageLog := headerMessages
-    let mut done := false
-    while !done do
-      done := (← Elab.Frontend.processCommand)
-      acc := acc ++ (← Elab.Frontend.getCommandState).messages
-    return acc
-  let (msgLog, _s) ← StateRefT'.run (ReaderT.run collect frontendCtx) frontendState
+  -- Elaborate synchronously (`wasmElabCommands`'s own loop over
+  -- `Command.elabCommandTopLevel`, inside `wasmElabCommandsPublic`) rather
+  -- than via `Elab.IO.processCommands`. The latter drives elaboration
+  -- through the language-server snapshot/task infrastructure, which spawns
+  -- elaboration tasks. In the single-threaded WASM worker those tasks are
+  -- never drained, leaving the runtime in a state where the *next*
+  -- `lean_wasm_compile` call fails immediately. The synchronous loop
+  -- creates no tasks, so the cached environment stays reusable across
+  -- compiles.
+  let cmdState := Elab.Command.mkState env {} {}
+  let (bodyMsgs, _s) ← wasmElabCommandsPublic cmdState code fileName parserState
+  let msgLog := headerMessages ++ bodyMsgs
 
   -- Output messages as JSON
   let messages := msgLog.toList
@@ -342,10 +340,10 @@ def wasmCompileWithContext (context code : String) (fileName : String := "<input
       let (header, parserState, headerMessages) ← Parser.parseHeader inputCtx
       IO.eprintln "[WASM DEBUG] wasmCompileWithContext: getting env..."
       let env ← getOrCreateWasmEnvFor (Elab.headerToImports header)
-      IO.eprintln "[WASM DEBUG] wasmCompileWithContext: building command state (preamble)..."
-      let cmdState ← mkWasmCommandState env
-      IO.eprintln "[WASM DEBUG] wasmCompileWithContext: elaborating context..."
-      let (msgs, s) ← wasmElabCommands inputCtx cmdState parserState headerMessages
+      IO.eprintln "[WASM DEBUG] wasmCompileWithContext: elaborating context (with public preamble)..."
+      let cmdState := Elab.Command.mkState env {} {}
+      let (bodyMsgs, s) ← wasmElabCommandsPublic cmdState context fileName parserState
+      let msgs := headerMessages ++ bodyMsgs
       IO.eprintln "[WASM DEBUG] wasmCompileWithContext: context elaborated, printing messages..."
       wasmPrintMessages inputCtx.fileMap msgs (fromContext := true)
       -- Keep only what `code` builds on; messages, info trees and pending
