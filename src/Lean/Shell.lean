@@ -97,6 +97,59 @@ def getOrCreateWasmEnvFor (imports : Array Import) : IO Environment := do
   wasmEnvCache.modify (·.push (key, env))
   return env
 
+/-- Elaborates the commands of `inputCtx` from `parserState` on, starting in
+`cmdState`, with `wasmCompile`'s synchronous loop and message collection. -/
+private def wasmElabCommands (inputCtx : Parser.InputContext) (cmdState : Elab.Command.State)
+    (parserState : Parser.ModuleParserState) (initial : MessageLog := {}) :
+    IO (MessageLog × Elab.Command.State) := do
+  let collect : Elab.Frontend.FrontendM MessageLog := do
+    let mut acc := initial
+    let mut done := false
+    while !done do
+      done := (← Elab.Frontend.processCommand)
+      acc := acc ++ (← Elab.Frontend.getCommandState).messages
+    return acc
+  let (msgs, s) ← StateRefT'.run (ReaderT.run collect { inputCtx })
+    { commandState := cmdState, parserState, cmdPos := parserState.pos }
+  return (msgs, s.commandState)
+
+/-- Elaborates `preamble` (a command, or several) against `cmdState`, folding
+the result into the returned state. `preamble` is parsed from its own input
+context, so it has no effect on the positions Lean reports for anything
+elaborated afterward from a different input context (the real `code`). -/
+private def wasmInjectPreamble (cmdState : Elab.Command.State) (preamble : String) :
+    IO Elab.Command.State := do
+  let inputCtx := Parser.mkInputContext preamble "<preamble>"
+  let (_, parserState, _) ← Parser.parseHeader inputCtx
+  let (_, s) ← wasmElabCommands inputCtx cmdState parserState
+  return s
+
+/-- Builds the command state `wasmCompile`/`wasmCompileWithContext` start
+elaborating user code from, given `env` (as `getOrCreateWasmEnvFor` returns
+it).
+
+`getOrCreateWasmEnvFor` imports at `.exported` level, since that is the only
+data the WASM build ships. But that also sets `env.isExporting`, and with
+`Init`/`Std` built under the module system, `env.header.isModule` too — and
+together those make a plain, unmarked top-level `def` in the *user's own*
+code (not just the imports) default to module-private visibility. Ordinary
+references to such a `def` still resolve (name resolution has a private-name
+fallback), but a `notation`/`infixl`/`prefix`/`scoped` command naming it does
+not go through that fallback when generating its pretty-printer unexpander, so
+it fails outright with "Unknown constant `_private.0...`" — for code that
+never asked to opt into the module system and never used `private` at all.
+
+Elaborating a `public section` first, via the normal command elaborator (not
+by prepending it to the user's own text, which would shift every reported
+line by one), restores classical default visibility for everything compiled
+afterward in this session, with no effect on position reporting. See
+https://github.com/cauli/lean4/pull/7#issuecomment-8201883603 for the full
+writeup and a minimal, WASM-free reproduction. -/
+private def mkWasmCommandState (env : Environment) (messages : MessageLog := {})
+    (opts : Options := {}) : IO Elab.Command.State := do
+  let cmdState := Elab.Command.mkState env messages opts
+  wasmInjectPreamble cmdState "public section"
+
 /--
 Compile Lean code using a cached environment.
 
@@ -124,7 +177,7 @@ def wasmCompile (code : String) (fileName : String := "<input>") : IO UInt32 := 
   IO.eprintln "[WASM DEBUG] Environment ready"
 
   let opts : Options := {}
-  let cmdState := Elab.Command.mkState env headerMessages opts
+  let cmdState ← mkWasmCommandState env headerMessages opts
 
   -- Elaborate synchronously with `Frontend.processCommands` — a plain loop over
   -- `Command.elabCommandTopLevel` — rather than `Elab.IO.processCommands`. The
@@ -229,22 +282,6 @@ def wasmLoadSnapshot (path : String) : IO UInt32 := do
 exercises should not pay for any of their contexts twice. -/
 private def wasmContextCacheSize : Nat := 4
 
-/-- Elaborates the commands of `inputCtx` from `parserState` on, starting in
-`cmdState`, with `wasmCompile`'s synchronous loop and message collection. -/
-private def wasmElabCommands (inputCtx : Parser.InputContext) (cmdState : Elab.Command.State)
-    (parserState : Parser.ModuleParserState) (initial : MessageLog := {}) :
-    IO (MessageLog × Elab.Command.State) := do
-  let collect : Elab.Frontend.FrontendM MessageLog := do
-    let mut acc := initial
-    let mut done := false
-    while !done do
-      done := (← Elab.Frontend.processCommand)
-      acc := acc ++ (← Elab.Frontend.getCommandState).messages
-    return acc
-  let (msgs, s) ← StateRefT'.run (ReaderT.run collect { inputCtx })
-    { commandState := cmdState, parserState, cmdPos := parserState.pos }
-  return (msgs, s.commandState)
-
 /-- Prints `msgs` as `wasmCompile` does, one JSON object per line, adding
 `"context": true` to those of a context. -/
 private def wasmPrintMessages (fileMap : FileMap) (msgs : MessageLog) (fromContext : Bool) :
@@ -291,8 +328,8 @@ def wasmCompileWithContext (context code : String) (fileName : String := "<input
       let inputCtx := Parser.mkInputContext context fileName
       let (header, parserState, headerMessages) ← Parser.parseHeader inputCtx
       let env ← getOrCreateWasmEnvFor (Elab.headerToImports header)
-      let (msgs, s) ← wasmElabCommands inputCtx (Elab.Command.mkState env {} {}) parserState
-        headerMessages
+      let cmdState ← mkWasmCommandState env
+      let (msgs, s) ← wasmElabCommands inputCtx cmdState parserState headerMessages
       wasmPrintMessages inputCtx.fileMap msgs (fromContext := true)
       -- Keep only what `code` builds on; messages, info trees and pending
       -- tasks belong to the context's own run.
