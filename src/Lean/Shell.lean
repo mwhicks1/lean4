@@ -116,13 +116,24 @@ private def wasmElabCommands (inputCtx : Parser.InputContext) (cmdState : Elab.C
 /-- Elaborates `preamble` (a command, or several) against `cmdState`, folding
 the result into the returned state. `preamble` is parsed from its own input
 context, so it has no effect on the positions Lean reports for anything
-elaborated afterward from a different input context (the real `code`). -/
+elaborated afterward from a different input context (the real `code`).
+
+Clears `snapshotTasks`/`prevLinterStates`/`codeQualityEntryTasks` from the
+returned state, the same as `wasmCompileWithContext` already does before
+caching a context's state: these hold `Task`s spawned while elaborating
+`preamble`, meant to be driven to completion by a scheduler. Nothing ever
+polls them in this single-threaded worker (that's why `wasmCompile` uses its
+own synchronous command loop instead of `Elab.IO.processCommands` to begin
+with), and leaving them in the state handed to a *separate* later
+`StateRefT'.run` call — rather than the run that created them — starves the
+WASM build's small fixed thread pool after only a few calls, hanging every
+later compile. -/
 private def wasmInjectPreamble (cmdState : Elab.Command.State) (preamble : String) :
     IO Elab.Command.State := do
   let inputCtx := Parser.mkInputContext preamble "<preamble>"
   let (_, parserState, _) ← Parser.parseHeader inputCtx
   let (_, s) ← wasmElabCommands inputCtx cmdState parserState
-  return s
+  return { s with snapshotTasks := #[], prevLinterStates := none, codeQualityEntryTasks := #[] }
 
 /-- Builds the command state `wasmCompile`/`wasmCompileWithContext` start
 elaborating user code from, given `env` (as `getOrCreateWasmEnvFor` returns
